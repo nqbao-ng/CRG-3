@@ -13,6 +13,7 @@ import torch.nn as nn
 from . import attention_graph
 from .state_scan import SelectiveStateScan
 from .gated_local import GatedLocalMixer
+from .relational_graph import RelationalMessagePassing
 
 
 class ForwardCost:
@@ -64,6 +65,14 @@ class ForwardCost:
             + 2 * rows * width * modalities)
         self.counts['gat_score_calls'] += 1
 
+    def relational_message(self, module, inputs, output):
+        _, edges = inputs
+        self.counts['adjacency_flops'] += 2 * edges.numel() * output.shape[-1]
+        if module.score is None:
+            self.counts['adjacency_flops'] += output.numel()  # degree normalization
+        else:
+            self.counts['attention_flops'] += edges.numel()  # target and source score addition
+
     def __enter__(self):
         for module in self.model.modules():
             if isinstance(module, nn.Linear):
@@ -76,6 +85,8 @@ class ForwardCost:
                 self.handles.append(module.register_forward_hook(self.gated_local))
             elif isinstance(module, attention_graph.AdditiveRelationScorer):
                 self.handles.append(module.register_forward_hook(self.additive_score))
+            elif isinstance(module, RelationalMessagePassing):
+                self.handles.append(module.register_forward_hook(self.relational_message))
         self.original_attention = attention_graph.attention_messages
 
         def counted_attention(query, keys, values, mask, normalization='joint', *, scores=None):

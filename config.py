@@ -2,9 +2,10 @@ from dataclasses import InitVar, dataclass
 from math import isfinite
 
 
-GRAPH_UPDATE_MODES = ("attention_joint",)
+GRAPH_UPDATE_MODES = ("attention_joint", "causal_rgcn", "causal_rgat")
 FUSION_MODES = ("concat",)
 ATTENTION_HISTORY_SCOPES = ("joint", "intra")
+ATTENTION_RELATION_GROUPINGS = ("separate", "merge_same_diff")
 INPUT_MODALITY_MODES = ("tav", "ta")
 
 
@@ -23,16 +24,17 @@ class ModelConfig:
     graph_gate: str = "on"  # off: retain context projection/dropout/residual
     attention_chunk_size: int = 64  # target rows processed together, per modality
     attention_layout: str = "pooled_roles_v1"  # Diff/Same pooling -> Adjacent -> Target
-    attention_adjacent_source: str = "updated"  # input: A, updated: recurrent B
-    attention_pool_reduction: str = "mean"  # legacy mean | joint sum | modality_mean (separate softmax + mean)
-    attention_score: str = "dot_product"  # dot_product | gat (additive scorer only)
+    attention_adjacent_source: str | None = None  # defaults to updated for role scan, input for baselines
+    attention_pool_reduction: str = "mean"  # role-scan pooling: mean | sum | modality_mean
+    attention_score: str = "dot_product"  # role-scan attention: dot_product | gat
     joint_local_mixer: str = "gmu_tanh_no_uz"
     joint_gate_normalization: str = "sigmoid"  # fixed scalar local gates
     joint_local_kernel: str = "off"  # fixed: no learned lag kernel
     joint_ssm_fusion: str = "off"  # fixed checkpoint metadata for private role scans
     fusion_mode: str = "concat"
     decoder_mode: InitVar[str] = "classifier"  # accepted only for legacy classifier metadata
-    attention_history_scope: str = "joint"
+    attention_history_scope: str | None = None  # defaults to joint for role scan, intra for baselines
+    attention_relation_grouping: str = "separate"
     role_scan_mode: str = "forward"  # fixed: scan in role order
     modality_loss_weight: float = 0.0  # legacy concat checkpoint with modality heads
     modalities: str = "tav"  # ta: legacy Text + Audio baselines
@@ -53,6 +55,8 @@ class ModelConfig:
             raise ValueError("attention_chunk_size must be positive")
         if self.attention_layout != "pooled_roles_v1":
             raise ValueError("Only attention_layout='pooled_roles_v1' is supported")
+        if self.attention_adjacent_source is None:
+            self.attention_adjacent_source = "updated" if self.graph_update_mode == "attention_joint" else "input"
         if self.attention_adjacent_source not in ("input", "updated"):
             raise ValueError("attention_adjacent_source must be 'input' or 'updated'")
         if self.attention_pool_reduction not in ("sum", "mean", "modality_mean"):
@@ -64,9 +68,18 @@ class ModelConfig:
         if self.joint_ssm_fusion != "off":
             raise ValueError("Only private role scans (joint_ssm_fusion='off') are supported")
         if self.attention_history_scope is None:
-            self.attention_history_scope = "joint"
+            self.attention_history_scope = "joint" if self.graph_update_mode == "attention_joint" else "intra"
         if self.attention_history_scope not in ATTENTION_HISTORY_SCOPES:
             raise ValueError(f"attention_history_scope must be one of {ATTENTION_HISTORY_SCOPES}")
+        if self.attention_relation_grouping not in ATTENTION_RELATION_GROUPINGS:
+            raise ValueError(f"attention_relation_grouping must be one of {ATTENTION_RELATION_GROUPINGS}")
+        if self.graph_update_mode != "attention_joint" and (
+                self.attention_history_scope != "intra"
+                or self.attention_adjacent_source != "input"
+                or self.attention_relation_grouping != "separate"):
+            raise ValueError(f"{self.graph_update_mode} uses intra-modality history, layer-input "
+                             "adjacency, and separate relation types. Set --attention_history_scope intra "
+                             "--attention_adjacent_source input --attention_relation_grouping separate.")
         if self.role_scan_mode != "forward":
             raise ValueError("Bidirectional role scan is retired. Use the original experiment source.")
         if self.joint_local_mixer != "gmu_tanh_no_uz":
@@ -120,7 +133,7 @@ def model_config_from_dict(values):
     if relation_placement != "group":
         raise ValueError("Source relation embedding is retired. Use the archived source "
                          "to load its checkpoint; current CRG adds relation embeddings after pooling.")
-    if (values.get('graph_update_mode', 'baseline') != 'attention_joint'
+    if (values.get('graph_update_mode', 'baseline') not in GRAPH_UPDATE_MODES
             or values.get('joint_local_mixer', 'conv') != 'gmu_tanh_no_uz'):
         raise ValueError('This checkpoint uses a retired u/z architecture or mixer; load its original source.')
     # New models always use d_inner=hidden. Accept old width-preserving configs,
@@ -135,7 +148,7 @@ def model_config_from_dict(values):
     values.setdefault("attention_pool_reduction", "sum")
     values.setdefault("attention_score", "dot_product")
     values.setdefault("joint_ssm_fusion", "off")
-    values.setdefault("attention_history_scope", "joint")
+    values.setdefault("attention_history_scope", None)
 
     values.setdefault("joint_gate_normalization", "sigmoid")
     values.setdefault("joint_local_kernel", "off")

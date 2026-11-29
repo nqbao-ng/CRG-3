@@ -15,7 +15,7 @@ from sklearn.metrics import accuracy_score, f1_score
 from torch.utils.data import DataLoader, Subset, SubsetRandomSampler
 
 from CRG3.config import (ModelConfig, GRAPH_UPDATE_MODES, FUSION_MODES,
-                         ATTENTION_HISTORY_SCOPES,
+                         ATTENTION_HISTORY_SCOPES, ATTENTION_RELATION_GROUPINGS,
                          model_config_from_dict)
 from CRG3.data_loader import (Collator, GraphSmileDataset, NUM_CLASSES, to_device,
                        split_train_validation, session_id)
@@ -67,7 +67,8 @@ def parse_args(argv=None):
             continue  # Checkpoint metadata, not a training argument.
         options = {}
         if name == "graph_update_mode":
-            options["choices"] = GRAPH_UPDATE_MODES
+            options.update(choices=GRAPH_UPDATE_MODES,
+                           help="Use the CRG role scan or a causal R-GCN/R-GAT encoder")
         if name == "fusion_mode":
             options.update(choices=FUSION_MODES, help=argparse.SUPPRESS)
         if name == "speaker_embeddings":
@@ -82,7 +83,10 @@ def parse_args(argv=None):
             options["choices"] = ("dot_product", "gat")
         if name == "attention_history_scope":
             options.update(choices=ATTENTION_HISTORY_SCOPES,
-                           help="Same/Diff attend to joint (default) or intra-modality history")
+                           help="Read joint or intra-modality history. The R-GCN/R-GAT baselines use intra.")
+        if name == "attention_relation_grouping":
+            options.update(choices=ATTENTION_RELATION_GROUPINGS,
+                           help="Pool Same and Diff separately or pool their union into one History role")
         if name == "joint_ssm_fusion":
             options.update(choices=(field.default,), help=argparse.SUPPRESS)
         if name == "role_scan_mode":
@@ -100,7 +104,8 @@ def parse_args(argv=None):
         if isinstance(field.default, bool):
             parser.add_argument(f"--{name}", action=argparse.BooleanOptionalAction, default=field.default, **options)
         else:
-            parser.add_argument(f"--{name}", type=type(field.default), default=field.default, **options)
+            parser.add_argument(f"--{name}", type=str if field.default is None else type(field.default),
+                                default=field.default, **options)
     args = parser.parse_args(argv)
     if args.epochs < 1 or args.batch_size < 1 or args.hidden < 1 or args.graph_layers < 1:
         parser.error("epochs, batch_size, hidden and graph_layers must be positive")
@@ -113,7 +118,9 @@ def parse_args(argv=None):
     if args.graph_rmsnorm not in ("on", "off"):
         parser.error("graph_rmsnorm must be 'on' or 'off'")
     try:
-        args.attention_history_scope = config_from_args(args).attention_history_scope
+        cfg = config_from_args(args)
+        args.attention_history_scope = cfg.attention_history_scope
+        args.attention_adjacent_source = cfg.attention_adjacent_source
     except ValueError as error:
         parser.error(str(error))
     if not 0 <= args.valid_ratio < 1:
@@ -402,8 +409,9 @@ def main(argv=None):
               "early_stopping_active": bool(args.patience and has_validation),
               "epochs": history}
     objective = f"focal(gamma={args.focal_gamma:g})" if args.loss_type == "focal" else "ce"
+    scan_backend = "PyTorch" if cfg.graph_update_mode == "attention_joint" else "none"
     print(f"CRG3 | {args.dataset} | {cfg.graph_update_mode} | fusion={cfg.fusion_mode} | loss={objective} | device={device} | "
-          "scan=PyTorch | "
+          f"scan={scan_backend} | "
           f"train={split_sizes[0]} val={split_sizes[1]} test={split_sizes[2]} | selection={selection}", flush=True)
     def synchronize():
         if device.type == "cuda":

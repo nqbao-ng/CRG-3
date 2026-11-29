@@ -1,9 +1,9 @@
-"""Window-gathered Diff/Same pooling -> [Diff, Same, Adjacent, Target] scan.
+"""Pool windowed dialogue history and scan its roles before Adjacent and Target.
 
 Each nonempty relation uses joint softmax + sum, separate softmax per modality
 + mean of modality contexts, or legacy joint softmax + source-count mean.
-Both groups read the same layer-input snapshot. The kernel-free gated tanh SSM
-scans a role sequence separately for each modality.
+History reads the layer-input snapshot as separate Diff/Same roles or as one
+role pooled over their union. The gated tanh SSM scans separately per modality.
 Missing roles are compacted out; scan state resets per target. No future input.
 Adjacent can use the input snapshot (A), or the previous updated node in this
 same layer (B). B preserves gradient through the node chain; groups still use H.
@@ -19,6 +19,7 @@ import torch.nn.functional as F
 
 from .graph import GateUpdate
 from .gated_local import GatedRoleScanBlock
+from .relational_graph import RelationalGraphLayer
 from .adjacency import (adjacency_from_neighbors, build_speaker_adjacency,
                         mask_dense_adjacency)
 
@@ -101,8 +102,8 @@ class AdditiveRelationScorer(nn.Module):
 def pack_role_tokens(tokens, present):
     """Compact present roles in their original order; padding stays after the read.
 
-    tokens [rows,4,d], present [rows,4]. The target read is always present for
-    scanned rows. Return a max-4-token padded sequence and the read position.
+    tokens [rows,roles,d], present [rows,roles]. The target read is always
+    present for scanned rows. Return the padded sequence and the read position.
     """
     positions = (present.long().cumsum(1) - 1).clamp_min(0)
     packed = torch.zeros_like(tokens).scatter_add(
@@ -130,6 +131,8 @@ class AttentionGraphLayer(nn.Module):
         self.pool_reduction = cfg.attention_pool_reduction
         self.attention_score = cfg.attention_score
         self.history_scope = cfg.attention_history_scope
+        self.merge_same_diff = cfg.attention_relation_grouping == "merge_same_diff"
+        history_roles = ("history",) if self.merge_same_diff else ("diff", "same")
         self.modalities = tuple(cfg.modalities)
         # Q/K/V projections are shared BETWEEN groups within this layer, while
         # each group has its own softmax denominator and role embedding.
@@ -138,7 +141,7 @@ class AttentionGraphLayer(nn.Module):
         self.key = nn.ModuleDict({m: nn.Linear(d, d, bias=False) for m in self.modalities})
         self.value = nn.ModuleDict({m: nn.Linear(d, d, bias=False) for m in self.modalities})
         self.relation_embedding = nn.ParameterDict({
-            r: nn.Parameter(torch.zeros(d)) for r in ("diff", "same")})
+            role: nn.Parameter(torch.zeros(d)) for role in history_roles})
         self.adjacent_proj = nn.ModuleDict({m: nn.Linear(d, d) for m in self.modalities})
         self.adjacent_embedding = nn.Parameter(torch.zeros(d))
         self.read_proj = nn.ModuleDict({m: nn.Linear(d, d) for m in self.modalities})
@@ -157,7 +160,7 @@ class AttentionGraphLayer(nn.Module):
                 self.gat_scorer = nn.ModuleDict({m: AdditiveRelationScorer(d) for m in self.modalities})
             # Separate from the retained post-pooling relation embeddings.
             self.score_relation_embedding = nn.ParameterDict({
-                r: nn.Parameter(torch.zeros(d)) for r in ('diff', 'same')})
+                role: nn.Parameter(torch.zeros(d)) for role in history_roles})
 
     def _pool_relation_rows(self, query, keys, values, target_rows, diff_mask,
                             same_mask, modality):
@@ -178,40 +181,30 @@ class AttentionGraphLayer(nn.Module):
         source_values = values[dialogue_rows[:, None], source_indices]
         # Near the start of a dialogue, clamped negative positions are padding,
         # not repeated edges to source0. Preserve any explicitly blocked edges.
-        diff_mask = diff_mask.gather(1, source_indices) & present_sources
-        same_mask = same_mask.gather(1, source_indices) & present_sources
-        if self.attention_score == 'gat':
-            diff_scores = self.gat_scorer[modality](
-                query, source_keys, self.score_relation_embedding['diff'])
-            same_scores = self.gat_scorer[modality](
-                query, source_keys, self.score_relation_embedding['same'])
-            diff_h, _ = attention_pool(query, source_keys, source_values, diff_mask,
-                                      self.pool_reduction, scores=diff_scores)
-            same_h, _ = attention_pool(query, source_keys, source_values, same_mask,
-                                      self.pool_reduction, scores=same_scores)
-        else:
-            diff_h, _ = attention_pool(query, source_keys, source_values, diff_mask,
-                                      self.pool_reduction)
-            same_h, _ = attention_pool(query, source_keys, source_values, same_mask,
-                                      self.pool_reduction)
-        return diff_h, same_h, diff_mask.any(-1), same_mask.any(-1)
-
-    def _pack_roles(self, diff_h, same_h, adjacent, read, diff_present, same_present,
-                    adjacent_present):
-        tokens = torch.stack([
-            diff_h + self.relation_embedding['diff'],
-            same_h + self.relation_embedding['same'],
-            adjacent + self.adjacent_embedding, read], dim=1)
-        present = torch.stack([diff_present, same_present, adjacent_present,
-                               torch.ones_like(adjacent_present)], dim=1)
-        return pack_role_tokens(tokens, present)
+        diff_window = diff_mask.gather(1, source_indices)
+        same_window = same_mask.gather(1, source_indices)
+        masks = ({"history": diff_window | same_window} if self.merge_same_diff
+                 else {"diff": diff_window, "same": same_window})
+        tokens, present = [], []
+        for role, mask in masks.items():
+            mask = mask & present_sources
+            scores = None
+            if self.attention_score == "gat":
+                scores = self.gat_scorer[modality](
+                    query, source_keys, self.score_relation_embedding[role])
+            pooled, _ = attention_pool(query, source_keys, source_values, mask,
+                                       self.pool_reduction, scores=scores)
+            tokens.append(pooled + self.relation_embedding[role])
+            present.append(mask.any(-1))
+        return tokens, present
 
     def _role_rows(self, query, keys, values, target_rows, diff_mask, same_mask,
                    adjacent, adjacent_mask, read, modality):
-        diff_h, same_h, diff_present, same_present = self._pool_relation_rows(
+        tokens, present = self._pool_relation_rows(
             query, keys, values, target_rows, diff_mask, same_mask, modality)
-        return self._pack_roles(diff_h, same_h, adjacent, read, diff_present,
-                                same_present, adjacent_mask)
+        tokens.extend((adjacent + self.adjacent_embedding, read))
+        present.extend((adjacent_mask, torch.ones_like(adjacent_mask)))
+        return pack_role_tokens(torch.stack(tokens, dim=1), torch.stack(present, dim=1))
 
     def _scan_rows(self, *args):
         sequence, read_position = self._role_rows(*args)
@@ -276,8 +269,12 @@ class AttentionGraphLayer(nn.Module):
         diff_mask = adjacency['diff'].reshape(B * N, N)
         same_mask = adjacency['same'].reshape(B * N, N)
         adjacent_mask = adjacency['adjacent'].any(-1).reshape(-1)
-        active = (diff_mask.any(-1) | same_mask.any(-1) | adjacent_mask) & valid.reshape(-1)
-        role_count = diff_mask.any(-1).long() + same_mask.any(-1).long() + adjacent_mask.long() + 1
+        diff_present, same_present = diff_mask.any(-1), same_mask.any(-1)
+        history_present = diff_present | same_present
+        active = (history_present | adjacent_mask) & valid.reshape(-1)
+        history_count = (history_present.long() if self.merge_same_diff
+                         else diff_present.long() + same_present.long())
+        role_count = history_count + adjacent_mask.long() + 1
         diagnostics = {
             'diff': {'neighbor_count': diff_mask.sum(-1).reshape(B, N).detach()},
             'same': {'neighbor_count': same_mask.sum(-1).reshape(B, N).detach()},
@@ -313,7 +310,8 @@ class AttentionGraphEncoder(nn.Module):
     def __init__(self, cfg):
         super().__init__()
         self.window = cfg.local_window
-        self.layers = nn.ModuleList(AttentionGraphLayer(cfg) for _ in range(cfg.graph_layers))
+        layer = AttentionGraphLayer if cfg.graph_update_mode == "attention_joint" else RelationalGraphLayer
+        self.layers = nn.ModuleList(layer(cfg) for _ in range(cfg.graph_layers))
         self.final_norm = nn.ModuleDict({
             m: nn.LayerNorm(cfg.hidden) for m in cfg.modalities})
 
