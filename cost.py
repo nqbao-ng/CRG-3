@@ -12,7 +12,7 @@ import torch.nn as nn
 
 from . import attention_graph
 from .state_scan import SelectiveStateScan
-from .gated_local import GatedLocalMixer
+from .gated_local import GatedLocalMixer, MeanPooledRoleMixer
 from .relational_graph import RelationalMessagePassing
 
 
@@ -43,6 +43,15 @@ class ForwardCost:
         self.counts['scan_exp_evaluations_excluded'] += tokens * state + module.d_inner * state
         self.counts['scan_channel_tokens'] += tokens
         self.counts['scan_calls'] += 1
+
+    def role_mean_pool(self, module, inputs, output):
+        rows, length, channels = inputs[0].shape
+        # Sum present roles and divide; mask/data movement remain excluded.
+        # Without read_position, forward computes a causal prefix mean at each token.
+        read_position = inputs[1] if len(inputs) > 1 else None
+        operations = 2 * length - 1 if read_position is None else length
+        self.counts['role_pool_flops'] += rows * operations * channels
+        self.counts['role_pool_calls'] += 1
 
     def gated_local(self, module, inputs, output):
         rows, length, channels = inputs[0].shape
@@ -81,6 +90,8 @@ class ForwardCost:
                 self.handles.append(module.register_forward_hook(self.conv))
             elif isinstance(module, SelectiveStateScan):
                 self.handles.append(module.register_forward_hook(self.scan))
+            elif isinstance(module, MeanPooledRoleMixer):
+                self.handles.append(module.register_forward_hook(self.role_mean_pool))
             elif isinstance(module, GatedLocalMixer):
                 self.handles.append(module.register_forward_hook(self.gated_local))
             elif isinstance(module, attention_graph.AdditiveRelationScorer):
@@ -132,6 +143,6 @@ class ForwardCost:
         result = dict(self.counts)
         result['total_major_arithmetic_flops'] = sum(self.counts[k] for k in (
             'linear_flops', 'conv1d_flops', 'attention_flops', 'scan_arithmetic_flops',
-            'gated_local_flops', 'adjacency_flops'))
+            'gated_local_flops', 'adjacency_flops', 'role_pool_flops'))
         result['gflops'] = result['total_major_arithmetic_flops'] / 1e9
         return result

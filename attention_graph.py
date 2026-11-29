@@ -133,6 +133,9 @@ class AttentionGraphLayer(nn.Module):
         self.history_scope = cfg.attention_history_scope
         self.merge_same_diff = cfg.attention_relation_grouping == "merge_same_diff"
         history_roles = ("history",) if self.merge_same_diff else ("diff", "same")
+        pooled_order = (*history_roles, "adjacent", "target")
+        scan_order = pooled_order if self.merge_same_diff else cfg.attention_role_order.split("_")
+        self.role_indices = tuple(pooled_order.index(role) for role in scan_order)
         self.modalities = tuple(cfg.modalities)
         # Q/K/V projections are shared BETWEEN groups within this layer, while
         # each group has its own softmax denominator and role embedding.
@@ -147,7 +150,8 @@ class AttentionGraphLayer(nn.Module):
         self.read_proj = nn.ModuleDict({m: nn.Linear(d, d) for m in self.modalities})
         self.read_embedding = nn.ParameterDict({m: nn.Parameter(torch.zeros(d)) for m in self.modalities})
         self.scan = nn.ModuleDict({m: GatedRoleScanBlock(
-            d, cfg.d_state, cfg.d_conv) for m in self.modalities})
+            d, cfg.d_state, cfg.d_conv, no_selective_scan=cfg.no_selective_scan)
+            for m in self.modalities})
         self.update = nn.ModuleDict({m: GateUpdate(d, cfg.dropout) for m in self.modalities})
         if cfg.graph_gate == "off":
             # Keep the same initialization for the remaining parameters.
@@ -204,7 +208,9 @@ class AttentionGraphLayer(nn.Module):
             query, keys, values, target_rows, diff_mask, same_mask, modality)
         tokens.extend((adjacent + self.adjacent_embedding, read))
         present.extend((adjacent_mask, torch.ones_like(adjacent_mask)))
-        return pack_role_tokens(torch.stack(tokens, dim=1), torch.stack(present, dim=1))
+        return pack_role_tokens(
+            torch.stack([tokens[index] for index in self.role_indices], dim=1),
+            torch.stack([present[index] for index in self.role_indices], dim=1))
 
     def _scan_rows(self, *args):
         sequence, read_position = self._role_rows(*args)
@@ -258,7 +264,7 @@ class AttentionGraphLayer(nn.Module):
         return torch.stack(nodes, dim=1)
 
     def forward(self, H, diff, same, valid, *, adjacency=None):
-        B, N, d = H['t'].shape
+        B, N, d = H[self.modalities[0]].shape
         if adjacency is None:
             adjacency = adjacency_from_neighbors(diff, same, valid, self.window)
         else:

@@ -100,7 +100,7 @@ def _mosei_class(values):
 class GraphSmileDataset(Dataset):
     """Official GraphSmile dialogue split, with textf0 as the only text stream."""
 
-    def __init__(self, path, dataset="IEMOCAP", split="train"):
+    def __init__(self, path, dataset="IEMOCAP", split="train", *, modalities="tav"):
         if dataset not in NUM_CLASSES:
             raise ValueError(f"Unsupported dataset: {dataset}")
         if split not in ("train", "test"):
@@ -125,24 +125,24 @@ class GraphSmileDataset(Dataset):
         self.keys = list(train_ids if split == "train" else test_ids)
         if not self.keys:
             raise ValueError(f"Empty {split} split")
+        sources = {"text": text, "audio": audio, "visual": visual}
+        feature_names = tuple(MODALITY_FEATURES[m] for m in modalities)
         self.records = []
         for key in self.keys:
-            t = np.asarray(text[key], dtype=np.float32)
-            a = np.asarray(audio[key], dtype=np.float32)
-            v = np.asarray(visual[key], dtype=np.float32)
+            features = {m: np.asarray(sources[m][key], dtype=np.float32) for m in feature_names}
             y = (_mosei_class(labels[key]) if dataset == "CMUMOSEI7"
                  else np.asarray(labels[key], dtype=np.int64).reshape(-1))
             n = len(y)
-            if n == 0 or any(x.ndim != 2 or x.shape[0] != n for x in (t, a, v)):
+            if n == 0 or any(x.ndim != 2 or x.shape[0] != n for x in features.values()):
                 raise ValueError(f"Feature/label length or rank mismatch for dialogue {key}")
             if len(speakers[key]) != n or y.min() < 0 or y.max() >= NUM_CLASSES[dataset]:
                 raise ValueError(f"Invalid speaker/label data for dialogue {key}")
-            if not all(np.isfinite(x).all() for x in (t, a, v)):
+            if not all(np.isfinite(x).all() for x in features.values()):
                 raise ValueError(f"Non-finite feature in dialogue {key}")
-            self.records.append({"id": key, "text": t, "audio": a, "visual": v,
+            self.records.append({"id": key, **features,
                                  "speaker": _speaker_ids(speakers[key]), "label": y})
         first = self.records[0]
-        self.feature_dims = {m: first[m].shape[1] for m in ("text", "audio", "visual")}
+        self.feature_dims = {m: first[m].shape[1] for m in feature_names}
         for record in self.records:
             if any(record[m].shape[1] != self.feature_dims[m] for m in self.feature_dims):
                 raise ValueError("Inconsistent feature dimensions across dialogues")

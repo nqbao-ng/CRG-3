@@ -69,12 +69,36 @@ class GatedRoleScanMixer(SelectiveStateScan):
         return self.out_proj(y)
 
 
-class GatedRoleScanBlock(nn.Module):
-    """Pre-normalize roles and add the residual to the scan update."""
+class MeanPooledRoleMixer(nn.Module):
+    """Keep the GMU and projection; mean-pool present role outputs in place of SSM."""
     def __init__(self, d_model, d_state=16, d_conv=4):
         super().__init__()
+        # Draw the same initialization, then retain only the shared components.
+        # SSM parameters are not registered or used by this ablation.
+        reference = GatedRoleScanMixer(d_model, d_state, d_conv)
+        self.out_proj = reference.out_proj
+        self.local = reference.local
+
+    def forward(self, x, read_position=None):
+        mixed = self.local(x)
+        if read_position is None:
+            count = torch.arange(1, x.shape[1] + 1, device=x.device, dtype=mixed.dtype)
+            pooled = mixed.cumsum(dim=1) / count[None, :, None]
+        else:
+            # Packed roles end at Target; exclude every padded slot after it.
+            present = torch.arange(x.shape[1], device=x.device)[None] <= read_position[:, None]
+            pooled = (mixed * present.unsqueeze(-1)).sum(dim=1)
+            pooled = pooled / (read_position + 1).to(mixed.dtype).unsqueeze(-1)
+        return self.out_proj(pooled)
+
+
+class GatedRoleScanBlock(nn.Module):
+    """Pre-normalize roles and add the residual to the scan update."""
+    def __init__(self, d_model, d_state=16, d_conv=4, *, no_selective_scan=False):
+        super().__init__()
         self.norm = RMSNorm(d_model)
-        self.mixer = GatedRoleScanMixer(d_model, d_state, d_conv)
+        mixer = MeanPooledRoleMixer if no_selective_scan else GatedRoleScanMixer
+        self.mixer = mixer(d_model, d_state, d_conv)
 
     def forward(self, x, read_position=None):
         update = self.mixer(self.norm(x), read_position)

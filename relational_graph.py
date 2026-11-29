@@ -33,7 +33,7 @@ class RelationalMessagePassing(nn.Module):
 
 
 class RelationalGraphLayer(nn.Module):
-    """Aggregate typed historical messages and apply the shared residual update."""
+    """Aggregate typed historical messages with a plain residual update."""
 
     relations = ("diff", "same", "adjacent")
 
@@ -47,10 +47,14 @@ class RelationalGraphLayer(nn.Module):
                 r: RelationalMessagePassing(cfg.hidden, use_attention) for r in self.relations
             }) for m in cfg.modalities
         })
-        self.update = nn.ModuleDict({m: GateUpdate(cfg.hidden, cfg.dropout) for m in cfg.modalities})
-        if cfg.graph_gate == "off":
-            for update in self.update.values():
-                update.gate = None
+        self.update = None
+        self.dropout = nn.Dropout(cfg.dropout)
+        if cfg.legacy_relational_update:
+            self.update = nn.ModuleDict({
+                m: GateUpdate(cfg.hidden, cfg.dropout) for m in cfg.modalities})
+            if cfg.graph_gate == "off":
+                for update in self.update.values():
+                    update.gate = None
 
     def forward(self, features, diff, same, valid, *, adjacency=None):
         if adjacency is None:
@@ -64,7 +68,10 @@ class RelationalGraphLayer(nn.Module):
             diff_context, same_context, adjacent_context = (
                 self.messages[modality][r](normalized, adjacency[r]) for r in self.relations)
             context = diff_context + same_context + adjacent_context
-            updated[modality] = self.update[modality](nodes, context, valid)
+            if self.update is None:
+                updated[modality] = (nodes + self.dropout(context)) * valid.unsqueeze(-1)
+            else:
+                updated[modality] = self.update[modality](nodes, context, valid)
 
         diagnostics = {
             "diff": {"neighbor_count": adjacency["diff"].sum(dim=-1).detach()},

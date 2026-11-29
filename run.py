@@ -15,15 +15,15 @@ from sklearn.metrics import accuracy_score, f1_score
 from torch.utils.data import DataLoader, Subset, SubsetRandomSampler
 
 from CRG3.config import (ModelConfig, GRAPH_UPDATE_MODES, FUSION_MODES,
-                         ATTENTION_HISTORY_SCOPES, ATTENTION_RELATION_GROUPINGS,
-                         model_config_from_dict)
+                         ATTENTION_HISTORY_SCOPES, ATTENTION_RELATION_GROUPINGS, ATTENTION_ROLE_ORDERS,
+                         INPUT_MODALITY_MODES, model_config_from_dict)
 from CRG3.data_loader import (Collator, GraphSmileDataset, NUM_CLASSES, to_device,
                        split_train_validation, session_id)
 from CRG3.model import CRG3, build_model
 
 
 _CHECKPOINT_ONLY_FIELDS = ("modality_loss_weight", "speaker_embedding_count",
-                           "speaker_position_embeddings")
+                           "speaker_position_embeddings", "legacy_relational_update")
 
 
 def parse_args(argv=None):
@@ -69,12 +69,15 @@ def parse_args(argv=None):
         if name == "graph_update_mode":
             options.update(choices=GRAPH_UPDATE_MODES,
                            help="Use the CRG role scan or a causal R-GCN/R-GAT encoder")
+        if name == "no_selective_scan":
+            options["help"] = "Replace SSM with mean pooling of valid GMU role outputs; retain target residual"
         if name == "fusion_mode":
             options.update(choices=FUSION_MODES, help=argparse.SUPPRESS)
         if name == "speaker_embeddings":
             options["help"] = "Add a trainable dialogue-local speaker vector to each projected modality"
         if name == "modalities":
-            options.update(choices=("tav",), help="Use Text, Audio and Visual for fusion")
+            options.update(choices=INPUT_MODALITY_MODES,
+                           help="Select which of Text, Audio and Visual enter the graph and classifier")
         if name == "attention_adjacent_source":
             options["choices"] = ("input", "updated")
         if name == "attention_pool_reduction":
@@ -87,6 +90,9 @@ def parse_args(argv=None):
         if name == "attention_relation_grouping":
             options.update(choices=ATTENTION_RELATION_GROUPINGS,
                            help="Pool Same and Diff separately or pool their union into one History role")
+        if name == "attention_role_order":
+            options.update(choices=ATTENTION_ROLE_ORDERS,
+                           help="Order of the separate role tokens entering the local mixer and forward scan")
         if name == "joint_ssm_fusion":
             options.update(choices=(field.default,), help=argparse.SUPPRESS)
         if name == "role_scan_mode":
@@ -96,7 +102,8 @@ def parse_args(argv=None):
         if name == "joint_gate_normalization":
             options["choices"] = ("sigmoid",)
         if name == "graph_gate":
-            options["choices"] = ("on", "off")
+            options.update(choices=("on", "off"),
+                           help="Role-scan context update gate. Defaults to on for role scan, off for R-GCN/R-GAT.")
         if name == "joint_local_kernel":
             options["choices"] = ("off",)
         if name in ("model_type", "message_mode", "graph_rmsnorm"):
@@ -121,6 +128,7 @@ def parse_args(argv=None):
         cfg = config_from_args(args)
         args.attention_history_scope = cfg.attention_history_scope
         args.attention_adjacent_source = cfg.attention_adjacent_source
+        args.graph_gate = cfg.graph_gate
     except ValueError as error:
         parser.error(str(error))
     if not 0 <= args.valid_ratio < 1:
@@ -165,8 +173,8 @@ def get_IEMOCAP_loaders(batch_size=32, valid=0.1, num_workers=0, pin_memory=Fals
                         data_path=None, local_window=20, limit_dialogs=0,
                         dataset="IEMOCAP", validation_session=1, validation_split="ratio",
                         *, modalities="tav"):
-    trainset = GraphSmileDataset(data_path, dataset, "train")
-    testset = GraphSmileDataset(data_path, dataset, "test")
+    trainset = GraphSmileDataset(data_path, dataset, "train", modalities=modalities)
+    testset = GraphSmileDataset(data_path, dataset, "test", modalities=modalities)
     if trainset.feature_dims != testset.feature_dims:
         raise ValueError("Train/test feature dimensions differ")
     if set(trainset.keys) & set(testset.keys):
@@ -208,8 +216,8 @@ def get_MELD_native_loaders(batch_size=16, valid=0.1, num_workers=0, pin_memory=
             digest.update(chunk)
     if digest.hexdigest() != native['dataset_sha256']:
         raise ValueError("Native MELD manifest does not match this feature pickle")
-    trainset = GraphSmileDataset(data_path, 'MELD', 'train')
-    testset = GraphSmileDataset(data_path, 'MELD', 'test')
+    trainset = GraphSmileDataset(data_path, 'MELD', 'train', modalities=modalities)
+    testset = GraphSmileDataset(data_path, 'MELD', 'test', modalities=modalities)
     groups = {phase: list(map(str, native[source]['ids']))
               for phase, source in [('train', 'train'), ('validation', 'dev'), ('test', 'test')]}
     if set(groups['train']) & set(groups['validation']) or (set(groups['train']) | set(groups['validation'])) & set(groups['test']):
@@ -399,7 +407,8 @@ def main(argv=None):
     checkpoint_name = "best_val.pt" if has_validation else "best_test.pt"
     phase = "validation" if has_validation else "test"
     report = {"name": "CRG-3", "selection": selection, "dataset": args.dataset,
-              "text_feature": "textf0", "config": vars(args), "model_config": asdict(cfg),
+              "text_feature": "textf0" if "t" in cfg.modalities else None,
+              "config": vars(args), "model_config": asdict(cfg),
               "feature_dims": train_data.feature_dims, "train_class_counts": class_counts,
               "split_dialogue_ids": split_ids,
               "parameter_count": sum(p.numel() for p in model.parameters()),
